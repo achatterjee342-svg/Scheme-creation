@@ -1,0 +1,124 @@
+
+import { InputDataRow, ProcessedDataRow, MDMRow, CHANNELS, ValidationReport } from '../types';
+import * as XLSX from 'xlsx';
+
+export const getCurrentMonthYear = () => {
+  const d = new Date();
+  return d.toLocaleString('default', { month: 'long', year: 'numeric' });
+};
+
+export const getLastDayOfMonth = () => {
+  const d = new Date();
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+  return last.toISOString().split('T')[0] + " 23:59:59";
+};
+
+export const getSystemDateStart = () => {
+  const d = new Date();
+  return d.toISOString().split('T')[0] + " 00:00:00";
+};
+
+export const generateMDMRows = (asmName: string, validatedData: ProcessedDataRow[]): MDMRow[] => {
+  const monthYear = getCurrentMonthYear();
+  const start = getSystemDateStart();
+  const end = getLastDayOfMonth();
+  const mdmRows: MDMRow[] = [];
+
+  validatedData.forEach((row) => {
+    CHANNELS.forEach((channel) => {
+      const name = `${asmName} - ${monthYear} - ${row.BTLPlanningGroup || row.Brand} - ${channel}`;
+      const firstErpId = name;
+      
+      const channelInfo = row.extractedData?.channels[channel];
+      
+      let slabs = [];
+      if (channel === 'Base') {
+        slabs = [{ condition: 0, discount: row.Base, isCash: false, unit: 'PC' }];
+      } else if (channelInfo && channelInfo.slabs && channelInfo.slabs.length > 0) {
+        slabs = channelInfo.slabs;
+      } else {
+        slabs = [{ condition: 0, discount: 0, isCash: false, unit: 'PC' }];
+      }
+
+      slabs.forEach((slab, sIdx) => {
+        const slabErpId = sIdx === 0 ? name : `${name} - ${sIdx}`;
+        
+        mdmRows.push({
+          name: name,
+          erp_id: slabErpId,
+          schemegrouping: firstErpId,
+          schemetype: slab.isCash ? 'Cash' : 'sku',
+          startdatetime: start,
+          enddatetime: end,
+          slab_name: slabErpId,
+          slab_erp_id: slabErpId,
+          slab_start_date: start,
+          slab_end_date: end,
+          for_skus: '',
+          applyincases: (channelInfo?.applyincases as (0 | 2)) || 0,
+          foramount: slab.isCash ? slab.condition : 0,
+          forquantity: slab.isCash ? 0 : slab.condition,
+          discount_percent: slab.discount,
+          apply_type: 'prorated',
+          channel: channel
+        });
+      });
+    });
+  });
+
+  return mdmRows;
+};
+
+export const validateMDMAgainstSource = (mdmRows: MDMRow[], sourceData: ProcessedDataRow[]): ValidationReport => {
+  const errors: string[] = [];
+  
+  sourceData.forEach(src => {
+    const planningGroup = src.BTLPlanningGroup || src.Brand;
+    const srcMdmRows = mdmRows.filter(m => m.name.includes(planningGroup));
+    
+    CHANNELS.forEach(chan => {
+      const chanRows = srcMdmRows.filter(m => m.channel === chan);
+      if (chanRows.length === 0) {
+        errors.push(`Missing sequence: ${chan} for ${planningGroup}.`);
+      }
+    });
+
+    const baseRow = srcMdmRows.find(m => m.channel === 'Base');
+    if (baseRow && baseRow.discount_percent !== src.Base) {
+      errors.push(`Base mismatch for ${planningGroup}: Expected ${src.Base}%, Got ${baseRow.discount_percent}%.`);
+    }
+
+    const erpIds = srcMdmRows.map(m => m.erp_id);
+    const duplicates = erpIds.filter((item, index) => erpIds.indexOf(item) !== index);
+    if (duplicates.length > 0) {
+      errors.push(`Duplicate ERP ID for ${planningGroup}: ${duplicates.join(', ')}`);
+    }
+  });
+
+  return {
+    isValid: errors.length === 0,
+    errors
+  };
+};
+
+export const exportToMDM130 = async (data: MDMRow[], templateFile?: File) => {
+  let workbook: XLSX.WorkBook;
+
+  if (templateFile) {
+    const arrayBuffer = await templateFile.arrayBuffer();
+    workbook = XLSX.read(arrayBuffer, { type: 'array' });
+    const sheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[sheetName];
+    
+    // Append data starting from the next available row
+    XLSX.utils.sheet_add_json(worksheet, data, { skipHeader: false, origin: -1 });
+  } else {
+    workbook = XLSX.utils.book_new();
+    const worksheet = XLSX.utils.json_to_sheet(data);
+    XLSX.utils.book_append_sheet(workbook, worksheet, "MDM_130_Upload");
+  }
+
+  XLSX.writeFile(workbook, `MDM_130_Architected_${Date.now()}.xlsx`);
+};
+
+export { parseFileToRows, downloadAsCSV } from './parsers_legacy';
